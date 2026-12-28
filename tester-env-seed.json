@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "app": "roundcube",
+  "credentials": "admin@example.net / admin",
+  "seed_command": "./tester-env seed",
+  "verify_command": "./tester-env verify",
+  "reset_command": "./tester-env reset && ./tester-env deploy && ./tester-env seed",
+  "notes": "Seeded by tester-env-content/seed.php using deterministic dataset tester-env-content/seed_data.php (Northstar Engineering / example.net). ./tester-env seed force-recreates the compose-internal GreenMail sidecar (ports 3143/3025, not exposed to host) and executes seed.php as www-data inside the web container to reset SQLite user data/caches and populate IMAP folders/messages via rcube_imap_generic APPEND with fixed UTC INTERNALDATEs (2026-10-30 to 2026-11-28) and exact flags, plus SQLite contacts, contact groups, identities, canned responses, and deterministic user preferences (prettydate=false, date_format=Y-m-d, time_format=H:i, timezone=UTC, check_all_folders=true). Re-running ./tester-env seed without reset is strictly idempotent.",
+  "requirements": {
+    "populated-inbox-with-flags-and-dates": {
+      "status": "present",
+      "evidence": "INBOX holds 9 deterministic emails with fixed UTC dates (2026-11-18 to 2026-11-28, rendered as Y-m-d H:i with prettydate=false): 3 unread ('Q4 Engineering Planning Kickoff' [Flagged], 'Design Review Follow-up', 'Re: Checkout API Latency Benchmarks') and 6 read ('Meeting Notes and Action Items' [Flagged, attachment notes.txt], 'Quarterly Access Audit Checklist', 'Invoice #4082 Ready for Review' [multipart/alternative HTML+text], 'Scheduled Maintenance Window Notice', 'Staging PostgreSQL Backup Verification' [attachment backup-checksums.csv], 'SSH Key Rotation Policy Reminder')."
+    },
+    "reply-chain-across-folders": {
+      "status": "present",
+      "evidence": "Reply chain linked by Message-ID/In-Reply-To/References spanning Sent ('Checkout API Latency Benchmarks' at 2026-11-27 09:45 UTC) and INBOX ('Re: Checkout API Latency Benchmarks' at 2026-11-27 11:20 UTC), plus Sent reply 'Re: Invoice #4082 Ready for Review' (2026-11-24 14:20 UTC) referencing INBOX 'Invoice #4082 Ready for Review'."
+    },
+    "standard-and-custom-imap-folders": {
+      "status": "present",
+      "evidence": "8 subscribed IMAP folders with deterministic counts: INBOX (9, 3 unread), Drafts (2 editable \\Draft messages), Sent (3, 0 unread), Archive (2, 0 unread), Trash (2, 0 unread), Junk (0), Projects (2, 1 unread, 1 flagged), Invoices (2, 0 unread, 1 with invoice-4019.txt attachment)."
+    },
+    "editable-draft-messages": {
+      "status": "present",
+      "evidence": "Drafts contains 2 \\Draft \\Seen messages: 'Draft: November On-Call Handoff Notes' (2026-11-28 08:30 UTC) and 'Draft: Q4 Disaster Recovery Drill Plan' (2026-11-25 17:15 UTC)."
+    },
+    "sqlite-contacts-and-groups": {
+      "status": "present",
+      "evidence": "Personal Addresses SQLite address book holds 7 contacts (Alice Vance, Bob Chen, Clara Rivera, Devon Patel, Elena Brooks, Marcus Webb, Priya Nair) and 2 contact groups: 'Engineering Team' (5 members) and 'Finance & Ops' (3 members)."
+    },
+    "settings-identities-and-responses": {
+      "status": "present",
+      "evidence": "Settings -> Identities has 2 deterministic identities: primary 'Alex Mercer' (admin@example.net, Northstar Engineering) and secondary 'Alex Mercer (Release Ops)' (admin@example.net, Northstar Release Team, reply-to releases@example.net). Settings -> Responses has 2 canned responses: 'Maintenance Window Acknowledged' and 'Invoice Received for Approval'."
+    }
+  }
+}

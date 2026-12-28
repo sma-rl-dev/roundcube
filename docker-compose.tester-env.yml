@@ -4,9 +4,7 @@ services:
     container_name: ${GREENMAIL_CONTAINER_NAME:-tester-env-roundcube-greenmail}
     environment:
       TZ: UTC
-      GREENMAIL_OPTS: '-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.auth.disabled -Dgreenmail.preload.dir=/emails'
-    volumes:
-      - ./tester-env-content/greenmail:/emails:ro
+      GREENMAIL_OPTS: '-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.auth.disabled'
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3143 && exec 3<>/dev/tcp/127.0.0.1/3025'"]
       interval: 2s

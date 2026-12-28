@@ -75,82 +75,146 @@ wait_for_health() {
 }
 
 roundcube_login_and_check() {
-  local check_inbox="${1:-0}"
-  local tmpdir cookies login_html token mail_html req_token list_json
-  tmpdir=$(mktemp -d)
-  cookies="$tmpdir/cookies.txt"
-
-  login_html=$(curl -fsS -c "$cookies" "${LOCAL_URL}/?_task=login") \
-    || { rm -rf "$tmpdir"; die "failed to fetch login page"; }
-
-  token=$(printf '%s' "$login_html" | python3 -c '
-import re, sys
-html = sys.stdin.read()
-m = re.search(r"name=[\"\x27]_token[\"\x27][^>]*value=[\"\x27]([^\"\x27]+)", html)
-if not m:
-    m = re.search(r"value=[\"\x27]([^\"\x27]+)[\"\x27][^>]*name=[\"\x27]_token[\"\x27]", html)
-print(m.group(1) if m else "")
-')
-  if [ -z "$token" ]; then
-    rm -rf "$tmpdir"
-    die "could not extract _token from login page"
-  fi
-
-  mail_html=$(curl -fsS -L -b "$cookies" -c "$cookies" \
-    -d "_token=${token}" \
-    -d "_task=login" \
-    -d "_action=login" \
-    -d "_timezone=UTC" \
-    -d "_url=_task=mail" \
-    --data-urlencode "_user=${RC_USER}" \
-    --data-urlencode "_pass=${RC_PASS}" \
-    "${LOCAL_URL}/?_task=login") || { rm -rf "$tmpdir"; die "login POST failed"; }
-
-  req_token=$(printf '%s' "$mail_html" | python3 -c '
-import re, sys
-html = sys.stdin.read()
-m = re.search(r"\"request_token\":\"([^\"]+)\"", html)
-print(m.group(1) if m else "")
-')
-  if [ -z "$req_token" ]; then
-    rm -rf "$tmpdir"
-    die "login did not reach authenticated mail view (missing request_token)"
-  fi
-
-  if [ "$check_inbox" = "1" ]; then
-    for folder in INBOX Drafts Sent Trash; do
-      if ! printf '%s' "$mail_html" | grep -q "\"${folder}\""; then
-        rm -rf "$tmpdir"
-        die "expected folder '${folder}' missing from mail view"
-      fi
-    done
-
-    list_json=$(curl -fsS -b "$cookies" -c "$cookies" \
-      -H "X-Roundcube-Request: ${req_token}" \
-      "${LOCAL_URL}/?_task=mail&_action=list&_mbox=INBOX&_remote=1") \
-      || { rm -rf "$tmpdir"; die "failed to fetch INBOX list JSON"; }
-
-    if ! printf '%s' "$list_json" | python3 -c '
+  local check_inbox="${1:-1}"
+  python3 - "$LOCAL_URL" "$RC_USER" "$RC_PASS" "$check_inbox" <<'PY' || die "seeded state verification failed"
+import http.cookiejar
+import json
+import re
 import sys
-data = sys.stdin.read()
-expected = [
-    "Q4 Engineering Planning Kickoff",
-    "Invoice #4082 Ready for Review",
-    "Quarterly Access Audit Checklist",
-    "Meeting Notes and Action Items",
-    "Scheduled Maintenance Window Notice",
-    "Design Review Follow-up",
+import urllib.parse
+import urllib.request
+
+base_url, username, password, check_flag = sys.argv[1:5]
+cj = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+def fetch(path, data=None, remote=False, req_token=""):
+    headers = {}
+    if remote:
+        headers["X-Roundcube-Request"] = req_token
+    req = urllib.request.Request(base_url + path, data=data, headers=headers)
+    with opener.open(req, timeout=20) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+login_html = fetch("/?_task=login")
+m = re.search(r'name=["\']_token["\'][^>]*value=["\']([^"\']+)', login_html)
+if not m:
+    m = re.search(r'value=["\']([^"\']+)["\'][^>]*name=["\']_token["\']', login_html)
+if not m:
+    raise SystemExit("Could not extract _token from login page")
+
+post_data = urllib.parse.urlencode({
+    "_token": m.group(1),
+    "_task": "login",
+    "_action": "login",
+    "_timezone": "UTC",
+    "_url": "_task=mail",
+    "_user": username,
+    "_pass": password,
+}).encode("utf-8")
+
+mail_html = fetch("/?_task=login", data=post_data)
+req_m = re.search(r'"request_token":"([^"]+)"', mail_html)
+if not req_m:
+    raise SystemExit("Login did not reach authenticated mail view (missing request_token)")
+req_token = req_m.group(1)
+
+if check_flag != "1":
+    sys.exit(0)
+
+expected_folders = {
+    "INBOX": [
+        "Q4 Engineering Planning Kickoff",
+        "Design Review Follow-up",
+        "Re: Checkout API Latency Benchmarks",
+        "Meeting Notes and Action Items",
+        "Quarterly Access Audit Checklist",
+        "Invoice #4082 Ready for Review",
+        "Scheduled Maintenance Window Notice",
+        "Staging PostgreSQL Backup Verification",
+        "SSH Key Rotation Policy Reminder",
+    ],
+    "Drafts": [
+        "Draft: November On-Call Handoff Notes",
+        "Draft: Q4 Disaster Recovery Drill Plan",
+    ],
+    "Sent": [
+        "Checkout API Latency Benchmarks",
+        "Re: Invoice #4082 Ready for Review",
+        "Approved Header Copy for Release 3.4",
+    ],
+    "Archive": [
+        "Q3 Retrospective Summary",
+        "Release 3.3 Postmortem Sign-off",
+    ],
+    "Trash": [
+        "Old CI Runner Deprecation Alert",
+        "October Developer Newsletter Digest",
+    ],
+    "Junk": [],
+    "Projects": [
+        "Project Atlas: API Gateway Migration Milestone",
+        "Project Atlas: Accessibility Checklist v2",
+    ],
+    "Invoices": [
+        "Invoice #4019 October Hosting Statement",
+        "Invoice #3955 September Hosting Statement",
+    ],
+}
+
+for folder in expected_folders:
+    if f'"{folder}"' not in mail_html:
+        raise SystemExit(f"Expected folder '{folder}' missing from mail view")
+
+for folder, subjects in expected_folders.items():
+    raw = fetch(f"/?_task=mail&_action=list&_mbox={urllib.parse.quote(folder)}&_remote=1", remote=True, req_token=req_token)
+    payload = json.loads(raw)
+    count = payload.get("env", {}).get("messagecount")
+    if count != len(subjects):
+        raise SystemExit(f"Folder {folder}: expected messagecount={len(subjects)}, got {count}")
+    exec_js = payload.get("exec", "")
+    missing = [s for s in subjects if s not in exec_js]
+    if missing:
+        raise SystemExit(f"Folder {folder}: missing subjects {missing}")
+    if folder == "INBOX":
+        if 'set_unread_count("INBOX",3,' not in exec_js:
+            raise SystemExit("INBOX missing expected unread count 3")
+        if "2026-11-28 09:15" not in exec_js:
+            raise SystemExit("INBOX missing deterministic date 2026-11-28 09:15")
+        if '"flagged":1' not in exec_js or '"seen":1' not in exec_js or '"multipart/mixed"' not in exec_js:
+            raise SystemExit("INBOX missing expected flagged/seen/attachment attributes")
+    if folder == "Projects":
+        if 'set_unread_count("Projects",1,' not in exec_js:
+            raise SystemExit("Projects missing expected unread count 1")
+
+ab_html = fetch("/?_task=addressbook")
+if "Engineering Team" not in ab_html or ("Finance & Ops" not in ab_html and "Finance &amp; Ops" not in ab_html):
+    raise SystemExit("Address book missing seeded contact groups")
+
+ab_json = fetch("/?_task=addressbook&_action=list&_source=0&_remote=1", remote=True, req_token=req_token)
+expected_contacts = [
+    "Alice Vance",
+    "Bob Chen",
+    "Clara Rivera",
+    "Devon Patel",
+    "Elena Brooks",
+    "Marcus Webb",
+    "Priya Nair",
 ]
-missing = [s for s in expected if s not in data]
-if missing:
-    print("Missing seeded subjects:", missing, file=sys.stderr)
-    sys.exit(1)
-'; then
-      rm -rf "$tmpdir"
-      die "INBOX verification failed"
-    fi
-  fi
-  rm -rf "$tmpdir"
+missing_contacts = [c for c in expected_contacts if c not in ab_json]
+if missing_contacts:
+    raise SystemExit(f"Address book missing contacts: {missing_contacts}")
+
+id_html = fetch("/?_task=settings&_action=identities")
+for ident in ["Alex Mercer", "Alex Mercer (Release Ops)"]:
+    if ident not in id_html:
+        raise SystemExit(f"Settings/Identities missing {ident}")
+
+resp_html = fetch("/?_task=settings&_action=responses")
+for resp_name in ["Maintenance Window Acknowledged", "Invoice Received for Approval"]:
+    if resp_name not in resp_html:
+        raise SystemExit(f"Settings/Responses missing {resp_name}")
+PY
 }
 
 cmd_deploy() {
@@ -168,11 +232,11 @@ cmd_seed() {
   local status
   status=$(http_status "/?_task=login")
   [ "$status" = "200" ] || die "seed requires a running stack (HTTP ${status}); run ./tester-env deploy first"
-  log "seed: recreating greenmail sidecar to restore preloaded INBOX fixtures"
+  log "seed: recreating greenmail sidecar for clean in-memory IMAP state"
   compose up -d --force-recreate --no-deps --wait greenmail
-  log "seed: performing initial login as ${RC_USER} to ensure default folders exist"
-  roundcube_login_and_check 0
-  log "seed: complete (6 INBOX messages + default folders)"
+  log "seed: populating IMAP folders/messages and SQLite contacts/identities/responses"
+  compose exec -T -u www-data web php /var/www/html/tester-env-content/seed.php
+  log "seed: complete"
 }
 
 cmd_verify() {
@@ -181,7 +245,7 @@ cmd_verify() {
   status=$(http_status "/?_task=login")
   [ "$status" = "200" ] || die "verify requires HTTP 200 on /?_task=login (got ${status})"
   roundcube_login_and_check 1
-  log "verify: PASS (login, INBOX/Drafts/Sent/Trash folders, and 6 seeded subjects verified)"
+  log "verify: PASS (8 folders, 22 messages, 7 contacts, 2 groups, 2 identities, 2 responses verified)"
 }
 
 cmd_reset() {
@@ -241,8 +305,10 @@ Usage: ./tester-env <command> [--port PORT] [--run-id ID] [--project-name NAME]
 Commands:
   deploy   Build from editable source (Dockerfile.tester-env) and start
            Roundcube + GreenMail, wait for HTTP 200.
-  seed     Force-recreate GreenMail to restore preloaded INBOX fixtures and ensure default folders.
-  verify   Login as admin@example.net/admin and assert default folders + 6 seeded INBOX subjects.
+  seed     Reset GreenMail + SQLite user state and populate deterministic folders,
+           messages, contacts, groups, identities, and responses.
+  verify   Login as admin@example.net/admin and assert all seeded folders,
+           messages, contacts, groups, identities, and responses.
   reset    Run docker compose down -v (removes containers and volumes; keeps image).
   stop     Stop containers while preserving volumes (alias: down).
   status   Show compose state, HTTP status, URLs, credentials, and image tag.
