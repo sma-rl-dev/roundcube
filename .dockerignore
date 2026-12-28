@@ -1,0 +1,8 @@
+.git
+.github
+.ci
+node_modules
+vendor
+temp/*
+logs/*
+tests

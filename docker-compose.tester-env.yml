@@ -1,0 +1,44 @@
+services:
+  greenmail:
+    image: greenmail/standalone:2.1.16
+    container_name: ${GREENMAIL_CONTAINER_NAME:-tester-env-roundcube-greenmail}
+    environment:
+      TZ: UTC
+      GREENMAIL_OPTS: '-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.auth.disabled -Dgreenmail.preload.dir=/emails'
+    volumes:
+      - ./tester-env-content/greenmail:/emails:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3143 && exec 3<>/dev/tcp/127.0.0.1/3025'"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.tester-env
+    image: ${IMAGE_TAG:-tester-env-roundcube:dev}
+    container_name: ${WEB_CONTAINER_NAME:-tester-env-roundcube-web}
+    environment:
+      TZ: UTC
+      RC_IMAP_HOST: greenmail:3143
+      RC_SMTP_HOST: greenmail:3025
+    ports:
+      - "${PORT:-8220}:80"
+    volumes:
+      - roundcube-data:/var/lib/roundcube
+    depends_on:
+      greenmail:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1/?_task=login >/dev/null || exit 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+    restart: unless-stopped
+
+volumes:
+  roundcube-data:

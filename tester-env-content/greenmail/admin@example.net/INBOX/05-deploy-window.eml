@@ -1,0 +1,14 @@
+From: Ops <ops@example.net>
+To: admin@example.net
+Subject: Scheduled Maintenance Window Notice
+Date: Fri, 27 Nov 2026 08:00:00 +0000
+Message-ID: <smoke-05-ops@example.net>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+
+Team,
+
+Routine maintenance is scheduled for Sunday 02:00-03:00 UTC.
+No mail delivery interruption is expected.
+
+Ops

@@ -1,0 +1,104 @@
+# syntax=docker/dockerfile:1.7
+FROM php:8.3-apache AS base
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=UTC
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        curl \
+        libfreetype6-dev \
+        libicu-dev \
+        libjpeg62-turbo-dev \
+        libpng-dev \
+        libsqlite3-dev \
+        libzip-dev \
+        sqlite3 \
+        unzip \
+        zlib1g-dev \
+    && docker-php-ext-configure gd --with-jpeg --with-freetype \
+    && docker-php-ext-install -j"$(nproc)" gd intl zip opcache exif \
+    && (php -m | grep -qi '^pdo_sqlite$' || docker-php-ext-install -j"$(nproc)" pdo_sqlite) \
+    && a2enmod rewrite headers expires deflate \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN sed -ri 's!/var/www/html!/var/www/html/public_html!g' \
+        /etc/apache2/sites-available/000-default.conf \
+        /etc/apache2/apache2.conf \
+    && printf '%s\n' \
+        '<Directory /var/www/html/public_html>' \
+        '    Options -Indexes +FollowSymLinks' \
+        '    AllowOverride All' \
+        '    Require all granted' \
+        '</Directory>' \
+        > /etc/apache2/conf-available/roundcube-public.conf \
+    && a2enconf roundcube-public \
+    && printf '%s\n' \
+        'date.timezone = UTC' \
+        'upload_max_filesize = 25M' \
+        'post_max_size = 25M' \
+        'memory_limit = 256M' \
+        'opcache.enable = 1' \
+        'opcache.validate_timestamps = 1' \
+        'opcache.revalidate_freq = 0' \
+        > /usr/local/etc/php/conf.d/roundcube.ini
+
+FROM base AS composer-deps
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+WORKDIR /app
+COPY composer.json composer.lock ./
+RUN --mount=type=cache,target=/root/.composer/cache \
+    COMPOSER_NO_SECURITY_BLOCKING=1 \
+    COMPOSER_NO_AUDIT=1 \
+    COMPOSER_MIRROR_PATH_REPOS=1 \
+    composer install --no-dev --no-interaction --no-scripts --no-autoloader
+
+FROM composer-deps AS jsdeps
+COPY jsdeps.json ./
+COPY bin/install-jsdeps.sh ./bin/install-jsdeps.sh
+COPY config/defaults.inc.php ./config/defaults.inc.php
+COPY plugins/filesystem_attachments ./plugins/filesystem_attachments
+COPY plugins/jqueryui ./plugins/jqueryui
+COPY program/include ./program/include
+COPY program/lib ./program/lib
+RUN --mount=type=cache,target=/tmp/js_cache \
+    mkdir -p /tmp/js_cache program/js plugins/enigma plugins/managesieve skins/elastic/deps \
+    && CACHEDIR=/tmp/js_cache php bin/install-jsdeps.sh
+
+FROM node:20-slim AS elastic-css
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --include=dev --omit=optional
+COPY skins/elastic ./skins/elastic
+COPY --from=jsdeps /app/skins/elastic/deps ./skins/elastic/deps
+RUN cd skins/elastic \
+    && ../../node_modules/.bin/lessc --clean-css="--s1 --advanced" styles/styles.less > styles/styles.min.css \
+    && ../../node_modules/.bin/lessc --clean-css="--s1 --advanced" styles/print.less > styles/print.min.css \
+    && ../../node_modules/.bin/lessc --clean-css="--s1 --advanced" styles/embed.less > styles/embed.min.css
+
+FROM base AS runtime
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+WORKDIR /var/www/html
+COPY . /var/www/html
+COPY --from=composer-deps /app/vendor /var/www/html/vendor
+COPY --from=jsdeps /app/program/js/jquery.min.js /var/www/html/program/js/jquery.min.js
+COPY --from=jsdeps /app/program/js/publickey.js /var/www/html/program/js/publickey.js
+COPY --from=jsdeps /app/program/js/tinymce /var/www/html/program/js/tinymce
+COPY --from=jsdeps /app/plugins/enigma/openpgp.min.js /var/www/html/plugins/enigma/openpgp.min.js
+COPY --from=jsdeps /app/plugins/managesieve/codemirror /var/www/html/plugins/managesieve/codemirror
+COPY --from=jsdeps /app/skins/elastic/deps /var/www/html/skins/elastic/deps
+COPY --from=elastic-css /app/skins/elastic/styles/styles.min.css /var/www/html/skins/elastic/styles/styles.min.css
+COPY --from=elastic-css /app/skins/elastic/styles/print.min.css /var/www/html/skins/elastic/styles/print.min.css
+COPY --from=elastic-css /app/skins/elastic/styles/embed.min.css /var/www/html/skins/elastic/styles/embed.min.css
+RUN composer dump-autoload --no-dev --no-interaction -o \
+    && rm -f /usr/bin/composer \
+    && cp tester-env-content/config.inc.php config/config.inc.php \
+    && rm -rf installer public_html/installer.php \
+    && mkdir -p logs temp /var/lib/roundcube \
+    && chown -R www-data:www-data logs temp /var/lib/roundcube \
+    && chmod 775 logs temp /var/lib/roundcube
+COPY --chmod=755 tester-env-content/entrypoint.sh /usr/local/bin/tester-env-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/tester-env-entrypoint.sh"]
+CMD ["apache2-foreground"]

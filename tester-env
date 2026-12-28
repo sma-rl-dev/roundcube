@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# tester-env CLI for Roundcube Webmail (roundcube/roundcubemail 1.7.7,
+# commit 3b774bc6272db5eeb680a802d83eb75d86a6fbb6).
+#
+# Services (see docker-compose.tester-env.yml):
+#   web        Source-built Roundcube on php:8.3-apache + SQLite
+#   greenmail  greenmail/standalone:2.1.16 (IMAP 3143 / SMTP 3025, auth.disabled)
+#
+# Deterministic credentials:
+#   admin@example.net / admin
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+COMPOSE_FILE="$SCRIPT_DIR/docker-compose.tester-env.yml"
+
+# IMAGE_TAG is set by scripts/rl-env to a content-addressed tag so identical
+# (baseline, patch-set) combos share an image. Manual invocations get :dev.
+IMAGE_NAME="${IMAGE_TAG:-tester-env-roundcube:dev}"
+RUN_ID="${RUN_ID:-}"
+PORT="${PORT:-8220}"
+CUSTOM_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-}"
+
+RC_USER="${RC_USER:-admin@example.net}"
+RC_PASS="${RC_PASS:-admin}"
+
+log() { printf '==> %s\n' "$*"; }
+die() { printf '==> ERROR: %s\n' "$*" >&2; exit 1; }
+
+refresh_names() {
+  local suffix=""
+  [ -n "$RUN_ID" ] && suffix="-$RUN_ID"
+  if [ -n "$CUSTOM_PROJECT_NAME" ]; then
+    PROJECT_NAME="$CUSTOM_PROJECT_NAME"
+  else
+    PROJECT_NAME="tester-env-roundcube${suffix}"
+  fi
+  WEB_CONTAINER_NAME="tester-env-roundcube-web${suffix}"
+  GREENMAIL_CONTAINER_NAME="tester-env-roundcube-greenmail${suffix}"
+  APP_URL="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+  LOCAL_URL="http://127.0.0.1:${PORT}"
+}
+
+compose() {
+  IMAGE_TAG="$IMAGE_NAME" \
+  PORT="$PORT" \
+  WEB_CONTAINER_NAME="$WEB_CONTAINER_NAME" \
+  GREENMAIL_CONTAINER_NAME="$GREENMAIL_CONTAINER_NAME" \
+    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" --project-directory "$SCRIPT_DIR" "$@"
+}
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker is required"
+  command -v curl >/dev/null 2>&1 || die "curl is required"
+}
+
+http_status() {
+  local path="$1" out
+  out=$(curl -sS -o /dev/null -w '%{http_code}' "${LOCAL_URL}${path}" 2>/dev/null) || true
+  printf '%s' "${out:-000}"
+}
+
+wait_for_health() {
+  local deadline=$((SECONDS + 180)) status
+  log "waiting for Roundcube HTTP 200 on ${LOCAL_URL}/?_task=login"
+  while [ $SECONDS -lt $deadline ]; do
+    status=$(http_status "/?_task=login")
+    if [ "$status" = "200" ]; then
+      log "web UI: UP (HTTP 200)"
+      return 0
+    fi
+    sleep 2
+  done
+  compose logs --tail 80 web greenmail 2>&1 || true
+  die "Roundcube did not become healthy within 180s"
+}
+
+roundcube_login_and_check() {
+  local check_inbox="${1:-0}"
+  local tmpdir cookies login_html token mail_html req_token list_json
+  tmpdir=$(mktemp -d)
+  cookies="$tmpdir/cookies.txt"
+
+  login_html=$(curl -fsS -c "$cookies" "${LOCAL_URL}/?_task=login") \
+    || { rm -rf "$tmpdir"; die "failed to fetch login page"; }
+
+  token=$(printf '%s' "$login_html" | python3 -c '
+import re, sys
+html = sys.stdin.read()
+m = re.search(r"name=[\"\x27]_token[\"\x27][^>]*value=[\"\x27]([^\"\x27]+)", html)
+if not m:
+    m = re.search(r"value=[\"\x27]([^\"\x27]+)[\"\x27][^>]*name=[\"\x27]_token[\"\x27]", html)
+print(m.group(1) if m else "")
+')
+  if [ -z "$token" ]; then
+    rm -rf "$tmpdir"
+    die "could not extract _token from login page"
+  fi
+
+  mail_html=$(curl -fsS -L -b "$cookies" -c "$cookies" \
+    -d "_token=${token}" \
+    -d "_task=login" \
+    -d "_action=login" \
+    -d "_timezone=UTC" \
+    -d "_url=_task=mail" \
+    --data-urlencode "_user=${RC_USER}" \
+    --data-urlencode "_pass=${RC_PASS}" \
+    "${LOCAL_URL}/?_task=login") || { rm -rf "$tmpdir"; die "login POST failed"; }
+
+  req_token=$(printf '%s' "$mail_html" | python3 -c '
+import re, sys
+html = sys.stdin.read()
+m = re.search(r"\"request_token\":\"([^\"]+)\"", html)
+print(m.group(1) if m else "")
+')
+  if [ -z "$req_token" ]; then
+    rm -rf "$tmpdir"
+    die "login did not reach authenticated mail view (missing request_token)"
+  fi
+
+  if [ "$check_inbox" = "1" ]; then
+    for folder in INBOX Drafts Sent Trash; do
+      if ! printf '%s' "$mail_html" | grep -q "\"${folder}\""; then
+        rm -rf "$tmpdir"
+        die "expected folder '${folder}' missing from mail view"
+      fi
+    done
+
+    list_json=$(curl -fsS -b "$cookies" -c "$cookies" \
+      -H "X-Roundcube-Request: ${req_token}" \
+      "${LOCAL_URL}/?_task=mail&_action=list&_mbox=INBOX&_remote=1") \
+      || { rm -rf "$tmpdir"; die "failed to fetch INBOX list JSON"; }
+
+    if ! printf '%s' "$list_json" | python3 -c '
+import sys
+data = sys.stdin.read()
+expected = [
+    "Q4 Engineering Planning Kickoff",
+    "Invoice #4082 Ready for Review",
+    "Quarterly Access Audit Checklist",
+    "Meeting Notes and Action Items",
+    "Scheduled Maintenance Window Notice",
+    "Design Review Follow-up",
+]
+missing = [s for s in expected if s not in data]
+if missing:
+    print("Missing seeded subjects:", missing, file=sys.stderr)
+    sys.exit(1)
+'; then
+      rm -rf "$tmpdir"
+      die "INBOX verification failed"
+    fi
+  fi
+  rm -rf "$tmpdir"
+}
+
+cmd_deploy() {
+  need_docker
+  log "image ${IMAGE_NAME}"
+  log "compose project ${PROJECT_NAME}, port ${PORT}, browser origin ${APP_URL}"
+  compose up -d --build --remove-orphans
+  wait_for_health
+  log "Roundcube is up: ${APP_URL}/ (local ${LOCAL_URL}/)"
+  log "credentials: ${RC_USER} / ${RC_PASS}"
+}
+
+cmd_seed() {
+  need_docker
+  local status
+  status=$(http_status "/?_task=login")
+  [ "$status" = "200" ] || die "seed requires a running stack (HTTP ${status}); run ./tester-env deploy first"
+  log "seed: recreating greenmail sidecar to restore preloaded INBOX fixtures"
+  compose up -d --force-recreate --no-deps --wait greenmail
+  log "seed: performing initial login as ${RC_USER} to ensure default folders exist"
+  roundcube_login_and_check 0
+  log "seed: complete (6 INBOX messages + default folders)"
+}
+
+cmd_verify() {
+  need_docker
+  local status
+  status=$(http_status "/?_task=login")
+  [ "$status" = "200" ] || die "verify requires HTTP 200 on /?_task=login (got ${status})"
+  roundcube_login_and_check 1
+  log "verify: PASS (login, INBOX/Drafts/Sent/Trash folders, and 6 seeded subjects verified)"
+}
+
+cmd_reset() {
+  need_docker
+  log "stopping ${PROJECT_NAME} and removing containers/volumes (roundcube-data)"
+  compose down -v --remove-orphans >/dev/null 2>&1 || true
+  log "reset complete (image ${IMAGE_NAME} preserved)"
+}
+
+cmd_stop() {
+  need_docker
+  log "stopping ${PROJECT_NAME} (volumes preserved)"
+  compose stop >/dev/null
+  log "stopped"
+}
+
+cmd_status() {
+  need_docker
+  log "project: ${PROJECT_NAME}"
+  compose ps 2>/dev/null || log "no compose state"
+  local status_code
+  status_code=$(http_status "/?_task=login")
+  log "http status: ${status_code}"
+  log "url: ${LOCAL_URL}/ (browser origin ${APP_URL}/)"
+  log "credentials: ${RC_USER} / ${RC_PASS}"
+  log "image: ${IMAGE_NAME}"
+}
+
+cmd_logs() {
+  need_docker
+  local follow=0 service=""
+  for arg in "$@"; do
+    case "$arg" in
+      -f|--follow) follow=1 ;;
+      *) service="$arg" ;;
+    esac
+  done
+  if [ "$follow" = "1" ]; then
+    if [ -n "$service" ]; then
+      compose logs -f --tail=200 "$service"
+    else
+      compose logs -f --tail=100
+    fi
+  else
+    if [ -n "$service" ]; then
+      compose logs --tail=200 "$service"
+    else
+      compose logs --tail=100
+    fi
+  fi
+}
+
+usage() {
+  cat <<EOF
+Usage: ./tester-env <command> [--port PORT] [--run-id ID] [--project-name NAME]
+
+Commands:
+  deploy   Build from editable source (Dockerfile.tester-env) and start
+           Roundcube + GreenMail, wait for HTTP 200.
+  seed     Force-recreate GreenMail to restore preloaded INBOX fixtures and ensure default folders.
+  verify   Login as admin@example.net/admin and assert default folders + 6 seeded INBOX subjects.
+  reset    Run docker compose down -v (removes containers and volumes; keeps image).
+  stop     Stop containers while preserving volumes (alias: down).
+  status   Show compose state, HTTP status, URLs, credentials, and image tag.
+  logs     Show container logs (optional: --follow, service: web | greenmail).
+  help     Show this help message.
+
+Environment:
+  IMAGE_TAG                    App image tag (default tester-env-roundcube:dev)
+  RUN_ID                       Scopes compose project, containers, and volumes
+  PORT                         Host port for Roundcube (default 8220)
+  COMPOSE_PROJECT_NAME         Override compose project name
+  TESTER_ENV_BROWSER_ORIGIN    Browser-visible origin (default http://localhost:PORT)
+EOF
+}
+
+main() {
+  local command="" positional=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) RUN_ID="${2:-}"; shift 2 ;;
+      --run-id=*) RUN_ID="${1#*=}"; shift ;;
+      --port) PORT="${2:-}"; shift 2 ;;
+      --port=*) PORT="${1#*=}"; shift ;;
+      --project-name) CUSTOM_PROJECT_NAME="${2:-}"; shift 2 ;;
+      --project-name=*) CUSTOM_PROJECT_NAME="${1#*=}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+  command="${positional[0]:-help}"
+  set -- "${positional[@]:1}"
+
+  refresh_names
+
+  case "$command" in
+    deploy) cmd_deploy ;;
+    seed) cmd_seed ;;
+    verify) cmd_verify ;;
+    reset) cmd_reset ;;
+    stop|down) cmd_stop ;;
+    status) cmd_status ;;
+    logs) cmd_logs "$@" ;;
+    help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
