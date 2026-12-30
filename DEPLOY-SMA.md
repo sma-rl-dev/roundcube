@@ -52,3 +52,9 @@ Source-built Roundcube Webmail `1.7.7` (`3b774bc6272db5eeb680a802d83eb75d86a6fbb
 - `PORT`: Host port mapped to container port `80` (default `8220`).
 - `RC_IMAP_HOST`: Defaults to `greenmail:3143`.
 - `RC_SMTP_HOST`: Defaults to `greenmail:3025`.
+
+## Verification Evidence
+
+- **Build & CLI**: `./tester-env deploy`, `./tester-env seed`, `./tester-env verify`, and `./tester-env reset` all pass on tag `1.7.7` (`3b774bc6272db5eeb680a802d83eb75d86a6fbb6`). Parallel `RUN_ID=rl-smoke PORT=8221` isolation verified without interfering with port `8220`.
+- **Browser Smoke (`browser-checker`)**: Verified at `http://host.docker.internal:8220/` — logged in as `admin@example.net`/`admin`, opened `Meeting Notes and Action Items` with `notes.txt`, and composed/sent `Browser Smoke Check` to `admin@example.net` (`Sent` 3 -> 4, `INBOX` unread badge 3 -> 4).
+- **Seed Verification (`browser-checker`)**: Visually confirmed all 8 IMAP folder counts, search filter `Invoice` (`1 messages found.`), attachment rendering, Address Book (7 contacts, 2 groups), and Settings (2 identities, 2 canned responses) with fixed UTC timestamps (`prettydate=false`).
